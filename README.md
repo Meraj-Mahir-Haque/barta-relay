@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Meraj-Mahir-Haque/barta-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/Meraj-Mahir-Haque/barta-relay/actions/workflows/ci.yml)
 
-Multi-channel notification & OTP dispatcher API in **Go** with circuit-breaker failover, HMAC-signed webhook delivery, per-tenant Redis rate caps, immutable template versioning, and append-only delivery auditing.
+Multi-channel notification & OTP dispatcher API in **Go** with circuit-breaker failover, HMAC-signed webhook delivery, per-tenant Redis rate caps, immutable template versioning, append-only delivery auditing, and an embedded zero-dependency Ops Console.
 
 Built as the backend-systems companion to [`baki-ledger`](https://github.com/Meraj-Mahir-Haque/baki-ledger) (*barta* = message in Bangla).
 
@@ -12,7 +12,7 @@ API callers never block on slow or failing SMS/email/webhook endpoints. Requests
 
 ```mermaid
 flowchart LR
-    C[Tenant / baki-ledger] -->|"POST /v1/notifications + Idempotency-Key"| A[Go API Server :8080]
+    C[Tenant / baki-ledger] -->|"POST /v1/notifications + Idempotency-Key"| A[Go API Server + Ops Console :8080]
     A -->|Lua rate limit & daily SMS quota| R[(Redis 8)]
     A -->|Tx: enqueue QUEUED| P[(PostgreSQL 19)]
     W[Go Worker Pool] -->|"SELECT ... FOR UPDATE SKIP LOCKED"| P
@@ -34,12 +34,14 @@ flowchart LR
 - **No plaintext OTPs at rest:** Sensitive/OTP payload fields are redacted in `redacted_payload`, and rendered bodies are cleared on terminal states. Dead-letter replay (`POST /v1/notifications/{id}/replay`) refuses to re-send redacted records without a fresh payload.
 - **Immutable versioned templates:** Versions transition `DRAFT` → `ACTIVE` → `ARCHIVED`, with at most one `ACTIVE` version per `(tenant_id, slug, channel)`. Notifications pin to the exact `template_version_id`.
 - **Append-only delivery audit:** Every attempt, skip, retry, and failover is stored in `delivery_attempts` with monotonic `attempt_no`, provider name, outcome, and latency.
+- **Embedded Ops Console (`web/`):** Zero-dependency HTML/CSS/JS dashboard embedded directly into the `api` binary via `//go:embed` (no Node/npm build step), served with a strict CSP. API keys stay strictly in browser `sessionStorage`.
 
 ## Tech Stack
 
 | Layer | Choice |
 | :--- | :--- |
 | Language & HTTP | Go 1.27 (`go-chi/chi/v5`) |
+| Embedded Ops UI | Vanilla HTML/CSS/JS via Go `//go:embed` (`web/`) |
 | Database | PostgreSQL 19 (`jackc/pgx/v5`) |
 | Rate Caps & Health State | Redis 8 (`redis:8.12-alpine`, `redis/go-redis/v9`) |
 | Circuit Breaker | `sony/gobreaker/v2` |
@@ -53,7 +55,7 @@ flowchart LR
 barta-relay/
 ├── .github/workflows/ci.yml      # go vet, go build, go test -race
 ├── cmd/
-│   ├── api/                      # HTTP API server (/healthz, /metrics, /v1/*)
+│   ├── api/                      # HTTP API server + embedded Ops Console (/, /console, /v1/*)
 │   ├── worker/                   # Dispatcher pool + Redis breaker publisher
 │   ├── mock-sms/                 # Local HTTP SMS & HMAC webhook chaos server
 │   └── loadtest/                 # Standalone concurrent enqueue load-tester
@@ -67,6 +69,7 @@ barta-relay/
 │   ├── render/                   # Template rendering & sensitive/OTP redaction
 │   ├── templates/                # Versioned template endpoints + tests
 │   └── worker/                   # SKIP LOCKED polling, backoff/jitter, DLQ transitions
+├── web/                          # Embedded Ops Console (embed.go, index.html, styles.css, app.js)
 ├── migrations/
 │   ├── 001_init.sql
 │   └── 002_week2_rendered_content.sql
@@ -80,18 +83,21 @@ barta-relay/
 └── README.md
 ```
 
-## API Endpoints
+## API & UI Endpoints
 
 All `/v1/*` routes require `X-API-Key`. Tenant identity is derived strictly from the SHA-256 hash of the API key.
 
 | Method & Path | Purpose |
 | :--- | :--- |
+| `GET /`, `GET /console` | Embedded Ops Console (live breakers, test send, attempts timeline, DLQ replay) |
 | `GET /healthz` | Readiness check for PostgreSQL and Redis |
 | `GET /metrics` | Prometheus text metrics (queue counts, attempts, breaker state) |
+| `GET /v1/templates` | List active templates and required variables for the authenticated tenant |
 | `POST /v1/templates` | Create a template (`slug`, `channel`) |
 | `GET /v1/templates/{channel}/{slug}/versions` | List versions for a template |
 | `POST /v1/templates/{channel}/{slug}/versions` | Create a new immutable `DRAFT` version |
 | `POST /v1/templates/{channel}/{slug}/versions/{version}/activate` | Activate a version (archives previous `ACTIVE`) |
+| `GET /v1/notifications` | List recent tenant notifications (optional `?status=&limit=`) |
 | `POST /v1/notifications` | Enqueue notification (`Idempotency-Key` required; `202` queued, `200` duplicate, `429` capped) |
 | `GET /v1/notifications/{id}` | Fetch notification status and redacted payload |
 | `GET /v1/notifications/{id}/attempts` | Fetch ordered append-only `delivery_attempts` |
@@ -115,7 +121,9 @@ All `/v1/*` routes require `X-API-Key`. Tenant identity is derived strictly from
    docker compose exec postgres psql -U barta -d barta_relay -c "INSERT INTO tenants (name, api_key_hash) VALUES ('dev-shop', encode(sha256(convert_to('barta_dev_key_123', 'UTF8')), 'hex')) ON CONFLICT (api_key_hash) DO NOTHING;"
    ```
 
-3. **Run the `baki-ledger` sample demo & open Mailpit:**
+3. **Open the Ops Console & run the `baki-ledger` sample demo:**
+
+   Open `http://127.0.0.1:8080`, paste `barta_dev_key_123` into **X-API-Key**, and click **Connect**. You can trigger test sends directly in the browser, or run the sample script:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\demo_baki_ledger.ps1
