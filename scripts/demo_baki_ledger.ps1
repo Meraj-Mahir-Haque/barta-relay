@@ -56,7 +56,7 @@ Send-AndWait -Label "low-stock" -ReqBody @{
 
 Send-AndWait -Label "baki-reminder" -ReqBody @{
   channel = "WEBHOOK"
-  recipient = "https://example.invalid/baki-hook"
+  recipient = "http://mock-sms:8090/webhook/primary"
   template_slug = "baki_payment_reminder"
   priority = "NORMAL"
   payload = @{ Customer = "Rahim Store"; DueBDT = "2450" }

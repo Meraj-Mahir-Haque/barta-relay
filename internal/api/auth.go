@@ -77,3 +77,7 @@ w.Header().Set("Content-Type", "application/json")
 w.WriteHeader(status)
 _ = json.NewEncoder(w).Encode(payload)
 }
+
+func WithTenant(ctx context.Context, t Tenant) context.Context {
+    return context.WithValue(ctx, tenantContextKey, t)
+}
