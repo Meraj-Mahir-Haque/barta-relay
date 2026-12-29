@@ -2,11 +2,13 @@ package main
 
 import (
 "context"
+"encoding/json"
 "errors"
 "log/slog"
 "net/http"
 "os"
 "os/signal"
+"sort"
 "syscall"
 "time"
 
@@ -14,12 +16,15 @@ import (
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/config"
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/db"
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/notification"
+"github.com/Meraj-Mahir-Haque/barta-relay/internal/provider"
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/ratelimit"
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/templates"
 "github.com/go-chi/chi/v5"
 "github.com/go-chi/chi/v5/middleware"
 "github.com/redis/go-redis/v9"
 )
+
+const providerHealthKey = "barta:providers:health"
 
 func main() {
 logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -93,6 +98,32 @@ r.Get("/templates/{channel}/{slug}/versions", tmplHandler.ListVersions)
 r.Post("/templates/{channel}/{slug}/versions", tmplHandler.CreateVersion)
 r.Post("/templates/{channel}/{slug}/versions/{version}/activate", tmplHandler.ActivateVersion)
 notifHandler.RegisterRoutes(r)
+r.Get("/providers/health", func(w http.ResponseWriter, r *http.Request) {
+ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+defer cancel()
+
+raw, err := rdb.HGetAll(ctx, providerHealthKey).Result()
+if err != nil {
+api.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "redis unavailable"})
+return
+}
+
+keys := make([]string, 0, len(raw))
+for k := range raw {
+keys = append(keys, k)
+}
+sort.Strings(keys)
+
+providers := make([]provider.HealthSnapshot, 0, len(keys))
+for _, k := range keys {
+var snap provider.HealthSnapshot
+if err := json.Unmarshal([]byte(raw[k]), &snap); err != nil {
+continue
+}
+providers = append(providers, snap)
+}
+api.WriteJSON(w, http.StatusOK, map[string]any{"providers": providers})
+})
 })
 
 srv := &http.Server{
