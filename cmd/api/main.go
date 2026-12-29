@@ -1,0 +1,113 @@
+package main
+
+import (
+"context"
+"errors"
+"log/slog"
+"net/http"
+"os"
+"os/signal"
+"syscall"
+"time"
+
+"github.com/Meraj-Mahir-Haque/barta-relay/internal/api"
+"github.com/Meraj-Mahir-Haque/barta-relay/internal/config"
+"github.com/Meraj-Mahir-Haque/barta-relay/internal/db"
+"github.com/Meraj-Mahir-Haque/barta-relay/internal/templates"
+"github.com/go-chi/chi/v5"
+"github.com/go-chi/chi/v5/middleware"
+"github.com/redis/go-redis/v9"
+)
+
+func main() {
+logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+cfg := config.Load()
+
+rootCtx := context.Background()
+pool, err := db.NewPostgresPool(rootCtx, cfg.DatabaseURL)
+if err != nil {
+logger.Error("postgres connection failed", "error", err)
+os.Exit(1)
+}
+defer pool.Close()
+
+rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
+defer func() { _ = rdb.Close() }()
+
+pingCtx, cancel := context.WithTimeout(rootCtx, 3*time.Second)
+if err := rdb.Ping(pingCtx).Err(); err != nil {
+logger.Warn("redis ping failed at startup", "error", err)
+}
+cancel()
+
+r := chi.NewRouter()
+r.Use(middleware.RequestID)
+r.Use(middleware.RealIP)
+r.Use(middleware.Recoverer)
+
+r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+defer cancel()
+
+pgErr := pool.Ping(ctx)
+redisErr := rdb.Ping(ctx).Err()
+
+status := http.StatusOK
+pgState, redisState := "ok", "ok"
+if pgErr != nil {
+pgState = "down"
+status = http.StatusServiceUnavailable
+}
+if redisErr != nil {
+redisState = "down"
+status = http.StatusServiceUnavailable
+}
+
+overall := "ok"
+if status != http.StatusOK {
+overall = "degraded"
+}
+api.WriteJSON(w, status, map[string]string{
+"status":   overall,
+"postgres": pgState,
+"redis":    redisState,
+})
+})
+
+tmplHandler := templates.NewHandler(pool)
+r.Route("/v1", func(r chi.Router) {
+r.Use(api.RequireAPIKey(pool))
+r.Post("/templates", tmplHandler.CreateTemplate)
+r.Get("/templates/{channel}/{slug}/versions", tmplHandler.ListVersions)
+r.Post("/templates/{channel}/{slug}/versions", tmplHandler.CreateVersion)
+r.Post("/templates/{channel}/{slug}/versions/{version}/activate", tmplHandler.ActivateVersion)
+})
+
+srv := &http.Server{
+Addr:              ":" + cfg.APIPort,
+Handler:           r,
+ReadHeaderTimeout: 5 * time.Second,
+ReadTimeout:       10 * time.Second,
+WriteTimeout:      15 * time.Second,
+IdleTimeout:       60 * time.Second,
+}
+
+stop := make(chan os.Signal, 1)
+signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+go func() {
+logger.Info("api listening", "port", cfg.APIPort, "env", cfg.AppEnv)
+if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+logger.Error("server error", "error", err)
+os.Exit(1)
+}
+}()
+
+<-stop
+logger.Info("shutting down api")
+shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer shutdownCancel()
+if err := srv.Shutdown(shutdownCtx); err != nil {
+logger.Error("graceful shutdown failed", "error", err)
+}
+}
