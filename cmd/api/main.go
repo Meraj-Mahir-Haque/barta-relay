@@ -13,6 +13,8 @@ import (
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/api"
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/config"
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/db"
+"github.com/Meraj-Mahir-Haque/barta-relay/internal/notification"
+"github.com/Meraj-Mahir-Haque/barta-relay/internal/ratelimit"
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/templates"
 "github.com/go-chi/chi/v5"
 "github.com/go-chi/chi/v5/middleware"
@@ -75,12 +77,22 @@ api.WriteJSON(w, status, map[string]string{
 })
 
 tmplHandler := templates.NewHandler(pool)
+limiter := ratelimit.New(rdb)
+notifHandler := notification.NewHandler(pool, limiter, func(ctx context.Context) (string, bool) {
+t, ok := api.TenantFromContext(ctx)
+if !ok {
+return "", false
+}
+return t.ID, true
+})
+
 r.Route("/v1", func(r chi.Router) {
 r.Use(api.RequireAPIKey(pool))
 r.Post("/templates", tmplHandler.CreateTemplate)
 r.Get("/templates/{channel}/{slug}/versions", tmplHandler.ListVersions)
 r.Post("/templates/{channel}/{slug}/versions", tmplHandler.CreateVersion)
 r.Post("/templates/{channel}/{slug}/versions/{version}/activate", tmplHandler.ActivateVersion)
+notifHandler.RegisterRoutes(r)
 })
 
 srv := &http.Server{
