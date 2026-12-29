@@ -5,11 +5,13 @@ import (
     "encoding/json"
     "errors"
     "fmt"
+    "io/fs"
     "log/slog"
     "net/http"
     "os"
     "os/signal"
     "sort"
+    "strconv"
     "strings"
     "syscall"
     "time"
@@ -21,6 +23,7 @@ import (
     "github.com/Meraj-Mahir-Haque/barta-relay/internal/provider"
     "github.com/Meraj-Mahir-Haque/barta-relay/internal/ratelimit"
     "github.com/Meraj-Mahir-Haque/barta-relay/internal/templates"
+    "github.com/Meraj-Mahir-Haque/barta-relay/web"
     "github.com/go-chi/chi/v5"
     "github.com/go-chi/chi/v5/middleware"
     "github.com/redis/go-redis/v9"
@@ -53,6 +56,23 @@ func main() {
     r.Use(middleware.RequestID)
     r.Use(middleware.RealIP)
     r.Use(middleware.Recoverer)
+
+    serveIndex := func(w http.ResponseWriter, r *http.Request) {
+        data, err := fs.ReadFile(web.Assets, "index.html")
+        if err != nil {
+            http.Error(w, "ops console unavailable", http.StatusInternalServerError)
+            return
+        }
+        w.Header().Set("Content-Type", "text/html; charset=utf-8")
+        w.Header().Set("Cache-Control", "no-store")
+        w.Header().Set("X-Content-Type-Options", "nosniff")
+        w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+        w.WriteHeader(http.StatusOK)
+        _, _ = w.Write(data)
+    }
+    r.Get("/", serveIndex)
+    r.Get("/console", serveIndex)
+    r.Handle("/assets/*", http.StripPrefix("/assets/", http.FileServer(http.FS(web.Assets))))
 
     r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
         ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
@@ -212,11 +232,121 @@ func main() {
 
     r.Route("/v1", func(r chi.Router) {
         r.Use(api.RequireAPIKey(pool))
+        r.Get("/templates", func(w http.ResponseWriter, r *http.Request) {
+            t, ok := api.TenantFromContext(r.Context())
+            if !ok {
+                api.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+                return
+            }
+            ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+            defer cancel()
+
+            rows, err := pool.Query(ctx, `
+                SELECT t.slug, t.channel, tv.version, tv.required_vars
+                FROM templates t
+                JOIN template_versions tv ON tv.template_id = t.id AND tv.status = 'ACTIVE'
+                WHERE t.tenant_id = $1
+                ORDER BY t.channel ASC, t.slug ASC`,
+                t.ID,
+            )
+            if err != nil {
+                api.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list templates"})
+                return
+            }
+            defer rows.Close()
+
+            type activeTemplate struct {
+                Slug         string   `json:"slug"`
+                Channel      string   `json:"channel"`
+                Version      int      `json:"version"`
+                RequiredVars []string `json:"required_vars"`
+            }
+            items := make([]activeTemplate, 0)
+            for rows.Next() {
+                var item activeTemplate
+                var rawVars []byte
+                if scanErr := rows.Scan(&item.Slug, &item.Channel, &item.Version, &rawVars); scanErr != nil {
+                    api.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to scan templates"})
+                    return
+                }
+                if len(rawVars) > 0 {
+                    _ = json.Unmarshal(rawVars, &item.RequiredVars)
+                }
+                if item.RequiredVars == nil {
+                    item.RequiredVars = []string{}
+                }
+                items = append(items, item)
+            }
+            if err := rows.Err(); err != nil {
+                api.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed reading templates"})
+                return
+            }
+            api.WriteJSON(w, http.StatusOK, map[string]any{"templates": items})
+        })
         r.Post("/templates", tmplHandler.CreateTemplate)
         r.Get("/templates/{channel}/{slug}/versions", tmplHandler.ListVersions)
         r.Post("/templates/{channel}/{slug}/versions", tmplHandler.CreateVersion)
         r.Post("/templates/{channel}/{slug}/versions/{version}/activate", tmplHandler.ActivateVersion)
+
+        r.Get("/notifications", func(w http.ResponseWriter, r *http.Request) {
+            t, ok := api.TenantFromContext(r.Context())
+            if !ok {
+                api.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+                return
+            }
+            statusFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("status")))
+            switch statusFilter {
+            case "", "QUEUED", "PROCESSING", "SENT", "FAILED", "DEAD_LETTER":
+            default:
+                api.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid status filter"})
+                return
+            }
+
+            limit := 25
+            if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+                if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 && n <= 100 {
+                    limit = n
+                }
+            }
+
+            ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+            defer cancel()
+
+            rows, err := pool.Query(ctx, `
+                SELECT id::text, idempotency_key, channel, recipient, priority, status,
+                       attempt_count, provider_used, created_at, updated_at
+                FROM notifications
+                WHERE tenant_id = $1 AND ($2 = '' OR status = $2)
+                ORDER BY created_at DESC
+                LIMIT $3`,
+                t.ID, statusFilter, limit,
+            )
+            if err != nil {
+                api.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list notifications"})
+                return
+            }
+            defer rows.Close()
+
+            items := make([]notification.NotificationResponse, 0)
+            for rows.Next() {
+                var n notification.NotificationResponse
+                if scanErr := rows.Scan(
+                    &n.ID, &n.IdempotencyKey, &n.Channel, &n.Recipient, &n.Priority,
+                    &n.Status, &n.AttemptCount, &n.ProviderUsed, &n.CreatedAt, &n.UpdatedAt,
+                ); scanErr != nil {
+                    api.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to scan notifications"})
+                    return
+                }
+                items = append(items, n)
+            }
+            if err := rows.Err(); err != nil {
+                api.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed reading notifications"})
+                return
+            }
+            api.WriteJSON(w, http.StatusOK, map[string]any{"notifications": items})
+        })
         notifHandler.RegisterRoutes(r)
+
         r.Get("/providers/health", func(w http.ResponseWriter, r *http.Request) {
             ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
             defer cancel()
