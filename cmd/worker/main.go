@@ -2,6 +2,7 @@ package main
 
 import (
 "context"
+"encoding/json"
 "log/slog"
 "os"
 "os/signal"
@@ -13,7 +14,10 @@ import (
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/db"
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/provider"
 "github.com/Meraj-Mahir-Haque/barta-relay/internal/worker"
+"github.com/redis/go-redis/v9"
 )
+
+const providerHealthKey = "barta:providers:health"
 
 func main() {
 logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -29,12 +33,21 @@ os.Exit(1)
 }
 defer pool.Close()
 
+rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
+defer func() { _ = rdb.Close() }()
+
+pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+if err := rdb.Ping(pingCtx).Err(); err != nil {
+logger.Warn("redis ping failed at startup", "error", err)
+}
+cancel()
+
 smtpHost := envOr("SMTP_HOST", "127.0.0.1")
 smtpPort := envOr("SMTP_PORT", "1025")
 smtpFrom := envOr("SMTP_FROM", "noreply@barta.local")
 concurrency := envIntOr("WORKER_CONCURRENCY", 2)
 
-dispatchers := map[string]worker.Dispatcher{
+senders := map[string]*provider.FailoverSender{
 "EMAIL": provider.NewFailoverSender(
 provider.NewSMTPSender("mailpit-smtp", smtpHost, smtpPort, smtpFrom, 3*time.Second),
 provider.NewMockSender("fallback-email", logger),
@@ -52,6 +65,14 @@ logger,
 ),
 }
 
+dispatchers := make(map[string]worker.Dispatcher, len(senders))
+for ch, s := range senders {
+dispatchers[ch] = s
+}
+
+healthDone := make(chan struct{})
+go publishProviderHealth(ctx, rdb, senders, logger, healthDone)
+
 w := worker.New(pool, dispatchers, logger, concurrency)
 logger.Info("worker loop starting",
 "env", cfg.AppEnv,
@@ -60,7 +81,46 @@ logger.Info("worker loop starting",
 "concurrency", concurrency,
 )
 w.Run(ctx)
+<-healthDone
 logger.Info("worker stopped cleanly")
+}
+
+func publishProviderHealth(ctx context.Context, rdb *redis.Client, senders map[string]*provider.FailoverSender, logger *slog.Logger, done chan<- struct{}) {
+defer close(done)
+publish := func() {
+fields := make(map[string]any, len(senders))
+for ch, sender := range senders {
+b, err := json.Marshal(sender.Snapshot(ch))
+if err != nil {
+logger.Error("marshal provider health failed", "channel", ch, "error", err)
+continue
+}
+fields[ch] = string(b)
+}
+if len(fields) == 0 {
+return
+}
+pubCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+defer cancel()
+pipe := rdb.Pipeline()
+pipe.HSet(pubCtx, providerHealthKey, fields)
+pipe.Expire(pubCtx, providerHealthKey, 15*time.Second)
+if _, err := pipe.Exec(pubCtx); err != nil && ctx.Err() == nil {
+logger.Warn("publish provider health failed", "error", err)
+}
+}
+
+publish()
+ticker := time.NewTicker(1 * time.Second)
+defer ticker.Stop()
+for {
+select {
+case <-ctx.Done():
+return
+case <-ticker.C:
+publish()
+}
+}
 }
 
 func envOr(key, fallback string) string {

@@ -4,10 +4,24 @@ import (
 "context"
 "errors"
 "log/slog"
+"strings"
 "time"
 
 "github.com/sony/gobreaker/v2"
 )
+
+type HealthSnapshot struct {
+Channel              string    `json:"channel"`
+Provider             string    `json:"provider"`
+Fallback             string    `json:"fallback,omitempty"`
+State                string    `json:"state"`
+Requests             uint32    `json:"requests"`
+TotalSuccesses       uint32    `json:"total_successes"`
+TotalFailures        uint32    `json:"total_failures"`
+ConsecutiveFailures  uint32    `json:"consecutive_failures"`
+ConsecutiveSuccesses uint32    `json:"consecutive_successes"`
+UpdatedAt            time.Time `json:"updated_at"`
+}
 
 type providerErr struct {
 record AttemptRecord
@@ -22,11 +36,15 @@ breaker  *gobreaker.CircuitBreaker[AttemptRecord]
 }
 
 func NewFailoverSender(primary, fallback Sender, logger *slog.Logger) *FailoverSender {
+return newFailoverSenderWithTimeout(primary, fallback, logger, 15*time.Second)
+}
+
+func newFailoverSenderWithTimeout(primary, fallback Sender, logger *slog.Logger, openTimeout time.Duration) *FailoverSender {
 cb := gobreaker.NewCircuitBreaker[AttemptRecord](gobreaker.Settings{
 Name:        primary.Name(),
 MaxRequests: 1,
 Interval:    30 * time.Second,
-Timeout:     15 * time.Second,
+Timeout:     openTimeout,
 ReadyToTrip: func(counts gobreaker.Counts) bool {
 return counts.ConsecutiveFailures >= 3
 },
@@ -55,6 +73,27 @@ breaker:  cb,
 
 func (f *FailoverSender) State() string {
 return f.breaker.State().String()
+}
+
+func (f *FailoverSender) Snapshot(channel string) HealthSnapshot {
+counts := f.breaker.Counts()
+state := strings.ToUpper(strings.ReplaceAll(f.breaker.State().String(), "-", "_"))
+var fbName string
+if f.fallback != nil {
+fbName = f.fallback.Name()
+}
+return HealthSnapshot{
+Channel:              channel,
+Provider:             f.primary.Name(),
+Fallback:             fbName,
+State:                state,
+Requests:             counts.Requests,
+TotalSuccesses:       counts.TotalSuccesses,
+TotalFailures:        counts.TotalFailures,
+ConsecutiveFailures:  counts.ConsecutiveFailures,
+ConsecutiveSuccesses: counts.ConsecutiveSuccesses,
+UpdatedAt:            time.Now().UTC(),
+}
 }
 
 func (f *FailoverSender) SendWithFailover(ctx context.Context, msg Message) []AttemptRecord {
